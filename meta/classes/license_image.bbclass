@@ -25,6 +25,99 @@ python write_package_manifest() {
         package_manifest.write(output)
 }
 
+VENDOR_LICENSE_PKGDATA_TARBALL ??= ""
+MW_LICENSE_PKGDATA_TARBALL ??= ""
+VENDOR_LICENSE_TARBALL ??= ""
+MW_LICENSE_TARBALL ??= ""
+
+do_rootfs[vardeps] += "VENDOR_LICENSE_PKGDATA_TARBALL MW_LICENSE_PKGDATA_TARBALL VENDOR_LICENSE_TARBALL MW_LICENSE_TARBALL"
+
+def get_license_archive(location, d):
+
+    import bb.fetch2
+    from pathlib import Path
+    from urllib.parse import urlparse
+
+    parsed = urlparse(location)
+
+    if parsed.scheme == "file":
+        archive = Path(parsed.path)
+
+    elif parsed.scheme:
+        bb.note("Fetching license bundle: %s" % location)
+
+        fetcher = bb.fetch2.Fetch([location], d)
+        fetcher.download()
+
+        archive = Path(fetcher.localpath(location))
+
+    else:
+        archive = Path(location)
+
+    if not archive.exists():
+        bb.fatal("License archive not found: %s" % location)
+
+    return archive
+
+def merge_license_artifact(location, dst_dir, d):
+    import tarfile
+    import tempfile
+    import shutil
+    from pathlib import Path
+
+    def merge(src, dst):
+        dst.mkdir(parents=True, exist_ok=True)
+
+        for item in src.iterdir():
+            target = dst / item.name
+
+            if item.is_dir() and not item.is_symlink():
+                merge(item, target)
+            elif not target.exists() and not target.is_symlink():
+                if item.is_symlink():
+                    target.symlink_to(os.readlink(item))
+                else:
+                    shutil.copy2(item, target, follow_symlinks=False)
+
+    if not location:
+        return
+
+    tmpdir = Path(tempfile.mkdtemp())
+
+    try:
+        archive = get_license_archive(location, d)
+
+        bb.note("Importing license artifact: %s" % location)
+
+        with tarfile.open(archive, "r:*") as tf:
+            tf.extractall(tmpdir)
+
+        merge(tmpdir, dst_dir)
+
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+def import_dependency_license_artifacts(d):
+    import bb.utils
+    from pathlib import Path
+
+    pkgdata_dir = Path(d.getVar("PKGDATA_DIR"))
+    license_dir = Path(d.getVar("LICENSE_DIRECTORY"))
+
+    lock = bb.utils.lockfile(str(pkgdata_dir / ".license-import.lock"))
+
+    try:
+        merge_license_artifact(d.getVar("MW_LICENSE_PKGDATA_TARBALL"), pkgdata_dir, d)
+
+        merge_license_artifact(d.getVar("VENDOR_LICENSE_PKGDATA_TARBALL"), pkgdata_dir, d)
+
+        merge_license_artifact(d.getVar("VENDOR_LICENSE_TARBALL"), license_dir, d)
+
+        merge_license_artifact(d.getVar("MW_LICENSE_TARBALL"), license_dir, d)
+
+    finally:
+        bb.utils.unlockfile(lock)
+
 python license_create_manifest() {
     import oe.packagedata
     from oe.rootfs import image_list_installed_packages
@@ -34,7 +127,9 @@ python license_create_manifest() {
     if build_images_from_feeds == "1" and generate_license_manifest != "1":	
         return 0
 
+    import_dependency_license_artifacts(d)
     pkg_dic = {}
+
     for pkg in sorted(image_list_installed_packages(d)):
         pkg_info = os.path.join(d.getVar('PKGDATA_DIR'),
                                 'runtime-reverse', pkg)
